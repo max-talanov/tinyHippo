@@ -1955,7 +1955,7 @@ def build_dg_module(
     )
 
 
-def dg_pattern_separation_stats(dg_module, sim_ms, window=None):
+def dg_pattern_separation_stats(dg_module, sim_ms, window=None, spikes=None):
     """Sparse-coding / pattern-separation metric for the granule population.
 
     The DG hallmark is a very low active fraction (~2-4% of granule cells per
@@ -1966,8 +1966,11 @@ def dg_pattern_separation_stats(dg_module, sim_ms, window=None):
     Returns a dict: active_fraction, n_active, n_gc, mean_rate_hz,
     plus a PASS/FLAG verdict against the 2-4% sparse-coding band.
     """
-    ev = nest.GetStatus(dg_module.spk_gc, "events")[0]
-    t = np.asarray(ev["times"]);  s = np.asarray(ev["senders"])
+    if spikes is None:   # this rank's recorder only; under MPI pass the gathered (t, s) instead
+        ev = nest.GetStatus(dg_module.spk_gc, "events")[0]
+        t = np.asarray(ev["times"]);  s = np.asarray(ev["senders"])
+    else:
+        t, s = (np.asarray(x) for x in spikes)
     if window is not None:
         m = (t >= window[0]) & (t <= window[1])
         t, s = t[m], s[m]
@@ -2083,6 +2086,56 @@ class DGNeurogenesisHook:
     pp_weight         : float
     rng               : object
     cohorts           : list = None
+
+
+def _dg_refresh_cohort(coh, ec_lii, basket_pop):
+    """Look a cohort's incoming synapses up again before writing them. On CPU
+    NEST the handles cached at birth go stale once later cohorts are connected
+    (1% of targets still matched), so the writes landed on other cells'
+    synapses. base_weights is re-read from NEST, which is the true state."""
+    (coh.in_conns, coh.pp_mask, coh.inhib_mask, coh.base_weights, coh.pre_idx,
+     coh.post_idx) = _dg_cache_cohort_incoming(coh.gc, ec_lii, basket_pop)
+
+
+def refresh_hook_conns(stc_hook, ec_module, mpfc_assoc_hook, mpfc_rec_hook,
+                       eclv_module, mpfc_module):
+    """--dg-neurogenesis connects new cells between Simulate calls, and on CPU
+    NEST that moves the synapses behind every cached SynapseCollection (mPFC
+    hooks: 0% of targets matched). Look each hook's synapses up again and
+    reorder the hook's per-synapse arrays to the new lookup's order. Synapses
+    are matched by (source, target, weight); the hook's weight mirror equals
+    NEST before the move, so the match is exact except between multapses with
+    equal source, target and weight, which are interchangeable for the hook."""
+    def gid(pop, idx):
+        return np.asarray(pop.tolist(), dtype=np.int64)[np.asarray(idx)]
+
+    todo = []
+    if stc_hook is not None:
+        todo.append(("stc", stc_hook, ec_module.pre_nc, ec_module.population,
+                     stc_hook.pre_ids, stc_hook.post_ids_g))
+    for name, h, pre, post in (("mpfc_assoc", mpfc_assoc_hook, eclv_module, mpfc_module),
+                               ("mpfc_rec", mpfc_rec_hook, mpfc_module, mpfc_module)):
+        if h is not None:
+            todo.append((name, h, pre.population, post.population,
+                         gid(pre.population, h.pre_idx), gid(post.population, h.post_idx)))
+    for name, h, pre, post, src0, tgt0 in todo:
+        c, src, tgt, w = get_conns_between(pre, post)
+        src, tgt = np.asarray(src), np.asarray(tgt)
+        w = np.round(np.asarray(w, dtype=float), 5)
+        w0 = np.round(np.asarray(h.w, dtype=float), 5)
+        n = len(src0)
+        o_old, o_new = np.lexsort((w0, tgt0, src0)), np.lexsort((w, tgt, src))
+        if len(src) != n or not (np.array_equal(src[o_new], src0[o_old])
+                                 and np.array_equal(tgt[o_new], tgt0[o_old])
+                                 and np.array_equal(w[o_new], w0[o_old])):
+            raise RuntimeError(f"refresh_hook_conns: {name}: the re-looked-up "
+                               f"synapses do not match the cached ones")
+        old_for_new = np.empty(n, dtype=np.int64)
+        old_for_new[o_new] = o_old
+        for k, v in list(vars(h).items()):      # every per-synapse array
+            if isinstance(v, np.ndarray) and v.ndim >= 1 and len(v) == n:
+                setattr(h, k, v[old_for_new])
+        h.conns = c
 
 
 def _dg_cache_cohort_incoming(gc_pop, ec_lii, basket_pop):
@@ -2281,6 +2334,7 @@ def run_dg_neurogenesis_hook(hook, dg_module, epoch, rate):
         if age > hook.maturation_epochs:
             continue  # intrinsic properties already relaxed to baseline
         inhib_scale, ie_val = _intrinsic_state(age)
+        _dg_refresh_cohort(coh, hook.ec_lii, dg_module.BASKET)
         coh.base_weights[coh.inhib_mask] = hook.w_basket_gc * inhib_scale
         # SetStatus on the full collection -- non-aged entries (perforant
         # path, Poisson residual, MC associational input) write back their
@@ -2351,6 +2405,7 @@ def run_dg_perforant_plasticity_hook(hook, dg_module, ec_module,
         frac = _dg_cohort_age_frac(hook, age)
         a_eff = A_assoc * (hook.young_pp_scale + frac * (1.0 - hook.young_pp_scale))
 
+        _dg_refresh_cohort(coh, hook.ec_lii, dg_module.BASKET)
         post_fired = fired(dg_module.spk_gc, coh.gc)
         pre_a  = np.zeros(len(coh.base_weights), dtype=bool)
         pre_a[coh.pp_mask] = pre_fired[coh.pre_idx[coh.pp_mask]]
@@ -2730,15 +2785,6 @@ class ECLVModule:
     K_ca1_lv    : int     # in-degree from CA1 PYR
     K_eclii_lv  : int     # in-degree from EC LII
     w_init      : float
-    # Incoming SynapseCollection + boolean mask marking the CA1-sourced
-    # entries, both captured at build time. lesion_hippocampus() needs exactly
-    # this and cannot afford to look it up later: GetConnections cost grows
-    # with total kernel size (30k incoming took 2.8 s on a bare kernel and
-    # 47.9 s once DG and the Schaffer STDP set existed), so the same scan at
-    # 12% after training is unbounded. Fetching here costs the same scan while
-    # the kernel is still small.
-    in_conns    : object = None
-    ca1_mask    : object = None
 
 
 @dataclass
@@ -3167,16 +3213,11 @@ def build_ec_lv(
     spk_lv = nest.Create("spike_recorder")
     nest.Connect(EC_LV, spk_lv)
 
-    # Cache the incoming synapses now, for lesion_hippocampus() (see the
-    # ECLVModule docstring: this scan gets dramatically more expensive once DG
-    # and the Schaffer STDP set are in the kernel).
-    # Only the CA1 -> LV synapses are ever touched (lesion zeroes them), so
-    # fetch exactly those, source-side (see get_conns_between).
-    t_c = _time.perf_counter()
-    in_conns, _src, _, _ = get_conns_between(ca1_pyr, EC_LV)
-    ca1_mask = np.ones(len(_src), dtype=bool)
-    print(f"  [ECLVModule] cached {len(_src):,} CA1->LV synapses for lesion "
-          f"in {_time.perf_counter()-t_c:.2f}s")
+    # Not used: lesion_hippocampus() looks the synapses up fresh (cached
+    # handles go stale on CPU NEST, see its docstring). The lookup is kept only
+    # so runs stay bit-identical with earlier ones: it changes the connection
+    # order NEST ends up with, and so every later spike.
+    get_conns_between(ca1_pyr, EC_LV)
 
     print(f"  [ECLVModule] Total build: {_time.perf_counter()-t0:.1f}s")
 
@@ -3187,8 +3228,6 @@ def build_ec_lv(
         K_ca1_lv    = K1,
         K_eclii_lv  = K2,
         w_init      = w_ca1_lv,
-        in_conns    = in_conns,
-        ca1_mask    = ca1_mask,
     )
 
 
@@ -3661,7 +3700,11 @@ def run_schaffer_stdp_hook(hook, net, t_start, t_end,
     d_ok[pot]  =  A_plus  * np.exp(-dt[pot] / tau)
     d_ok[~pot] = -A_minus * np.exp( dt[~pot] / tau)
     dw[ok] = d_ok
-    hook.w = np.clip(hook.w + dw, w_min, w_max)
+    # Only the plastic subset is bounded. Clipping the whole vector set every
+    # inhibitory input of CA1 PYR (negative weight) to +w_min and capped other
+    # excitatory inputs at w_max on the first call.
+    _p = hook.mask if hook.mask is not None else slice(None)
+    hook.w[_p] = np.clip(hook.w[_p] + dw[_p], w_min, w_max)
     nest.SetStatus(hook.conns, "weight", hook.w.tolist())
 
     hook.n_calls += 1
@@ -3682,47 +3725,32 @@ def lesion_hippocampus(net, ec_module, eclv_module, stc=None):
     remains is exactly what a "remote" memory would have to run on
     (Frankland & Bontempi 2005: remote memory survives hippocampal lesion).
 
-    Zeroing the projection rather than deleting neurons keeps the network
-    topology and all cached synapse handles valid.
+    The synapses are looked up now, source-side (get_conns_between), never from
+    handles cached earlier. On CPU NEST a SynapseCollection holds connection
+    positions, not identities: later Connect calls and the sort at the first
+    Simulate move synapses, so a stale handle still points at a synapse from
+    the same source but onto a different target. In some configs the old
+    build-time handles zeroed CA1 -> CA1 and CA1 -> basket synapses and left
+    most CA1 -> EC LV on (15,425 of 18,000 measured). After zeroing, the
+    weights are read back and must be 0.
 
     NEVER call GetConnections(source=, target=) here: filtering on source makes
-    NEST scan the whole kernel connection table, which at 12% with the Schaffer
-    STDP set present is ~19M+ synapses and took >9 h (it is what killed the
-    first Test-3 job). GetConnections(target=) hits only that population's
-    incoming slots -- the same fast path build_stc_hook() documents -- and the
-    source filtering is then done in numpy. Better still, reuse the handles the
-    STC hook already fetched: cost zero.
+    NEST scan the whole kernel connection table (>9 h at 12%).
+
+    stc.w (the STC host mirror) keeps the learned weights on purpose, so no STC
+    update may run after the cut: it would write them back. The parser forbids
+    the one path that did (--cortical-recall with --homeostasis).
     """
     import nest
     n = 0
-    ca1 = np.asarray(net["PYR"].tolist(), dtype=np.int64)
     for m in (ec_module, eclv_module):
         if m is None:
             continue
-        if stc is not None and m is ec_module and getattr(stc, "conns", None) is not None:
-            c = stc.conns                       # already fetched, all CA1->EC
-            if len(c):
-                nest.SetStatus(c, "weight", np.zeros(len(c)))
-                n += len(c)
-            continue
-        if getattr(m, "in_conns", None) is not None and getattr(m, "ca1_mask", None) is not None:
-            c, keep = m.in_conns, m.ca1_mask    # cached at build time
-        else:
-            t0 = time.perf_counter()
-            c = nest.GetConnections(target=m.population)
-            src = np.asarray(c.get("source"), dtype=np.int64)
-            keep = np.isin(src, ca1)
-            print(f"  [lesion] scanned {len(src):,} incoming in "
-                  f"{time.perf_counter()-t0:.1f}s, {int(keep.sum()):,} from CA1")
-        if not keep.any():
-            continue
-        # A SynapseCollection cannot be sub-indexed by an array, so rewrite the
-        # whole weight vector with the CA1 entries zeroed and everything else
-        # left at its current value.
-        w = np.asarray(c.get("weight"), dtype=float)
-        w[keep] = 0.0
-        nest.SetStatus(c, "weight", w)
-        n += int(keep.sum())
+        c, _, _, _ = get_conns_between(net["PYR"], m.population)
+        nest.SetStatus(c, "weight", np.zeros(len(c)))
+        if np.any(np.asarray(get_conns_between(net["PYR"], m.population)[3]) != 0):
+            raise RuntimeError("lesion: CA1 -> cortex weights are not zero")
+        n += len(c)
     print(f"  [lesion] CA1->cortex silenced: {n:,} synapses zeroed "
           f"(cortex intact, hippocampus disconnected)")
     return n
@@ -4798,12 +4826,12 @@ def save_replay_hdf5(net, sim_ms, scale_label, outpath, bin_ms=10.0,
             # be read offline without re-deriving it from the granule rasters.
             h5["dg_gc"].attrs["K_mf_ca3_sup"]  = dg_module.K_mf_sup
             h5["dg_gc"].attrs["K_mf_ca3_deep"] = dg_module.K_mf_deep
-            overall = dg_pattern_separation_stats(dg_module, sim_ms)
+            overall = dg_pattern_separation_stats(dg_module, sim_ms, spikes=spk_cache["dg_gc"])
             h5["dg_gc"].attrs["active_fraction"] = overall["active_fraction"]
             h5["dg_gc"].attrs["n_active"]        = overall["n_active"]
             h5["dg_gc"].attrs["sparse_verdict"]  = overall["verdict"]
             for name, win in [("fwd", net["swr_fwd"]), ("rev", net["swr_rev"])]:
-                w = dg_pattern_separation_stats(dg_module, sim_ms, window=win)
+                w = dg_pattern_separation_stats(dg_module, sim_ms, window=win, spikes=spk_cache["dg_gc"])
                 h5["dg_gc"].attrs[f"active_fraction_{name}"] = w["active_fraction"]
 
         # --- sequence group membership (CA3 SUP + DEEP) ----------------------
@@ -5483,6 +5511,16 @@ Dentate gyrus (Phase 6.2):
                       "population's cache is computationally infeasible at MN5 "
                       "scale, see build_dg_neurogenesis_hook), so without "
                       "--dg-neurogenesis there is nothing for it to update")
+    if args.schaffer_stdp and args.dg_neurogenesis:
+        # new cohorts move the cached CA1-incoming synapses; a re-lookup of all
+        # of them every epoch is too slow at 12% (1414 s once)
+        parser.error("--schaffer-stdp cannot be combined with --dg-neurogenesis")
+    if args.cortical_recall and args.homeostasis:
+        # the homeostasis verification epochs run after the cortical-recall
+        # lesion and run_stc_hook writes the pre-lesion STC weights (stc_hook.w)
+        # back onto CA1 -> EC LII, which undoes the lesion
+        parser.error("--cortical-recall and --homeostasis cannot be combined: the homeostasis "
+                     "verification epochs rewrite CA1 -> EC weights after the lesion")
 
     cfg = build_scale_config(args.scale)
 
@@ -5724,11 +5762,6 @@ Dentate gyrus (Phase 6.2):
                   f"delay={args.ec_ca3_delay} ms group_frac={args.ec_ca3_group_frac} "
                   f"({len(_tgt) * _K:,} synapses, {time.perf_counter() - t_c:.1f}s)")
 
-    # ---- Phase C step 2: Schaffer STDP --------------------------------------
-    schaffer_hook = None
-    if args.schaffer_stdp:
-        schaffer_hook = build_schaffer_stdp_hook(net)
-
     # ---- Optional Phase 6.2: dentate gyrus -----------------------------------
     dg_module = None
     if args.dg:
@@ -5816,6 +5849,13 @@ Dentate gyrus (Phase 6.2):
             )
 
     # ---- Plasticity hooks: after ALL populations are wired -------------------
+    # Schaffer STDP (Phase C step 2). Built here, after every Connect: built
+    # before DG / EC / mPFC, its cached CA1-incoming handles went stale on CPU
+    # NEST (1% of targets still matched).
+    schaffer_hook = None
+    if args.schaffer_stdp:
+        schaffer_hook = build_schaffer_stdp_hook(net)
+
     stc_hook = None
     if args.stc and ec_module is not None:
         print(">>> Initialising STC hook (Phase 2)...")
@@ -5852,6 +5892,9 @@ Dentate gyrus (Phase 6.2):
         if neurogenesis_hook is not None and args.dg_neurogenesis:
             run_dg_neurogenesis_hook(neurogenesis_hook, dg_module, epoch,
                                      args.neurogenesis_rate)
+            # the new cohort's Connect calls move cached synapses (CPU NEST)
+            refresh_hook_conns(stc_hook, ec_module, mpfc_assoc_hook, mpfc_rec_hook,
+                               eclv_module, mpfc_module)
         nest.Simulate(SIM_MS)
 
         # Phase 10: DG perforant-path Hebbian learning, same two SWR windows
